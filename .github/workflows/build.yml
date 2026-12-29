@@ -1,0 +1,781 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Code
+        run: |
+          set -e
+          mkdir -p build-src/.
+          cat > build-src/settings.gradle <<'ENDFILE'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "ShahiLudoNative"
+          include ':app'
+          ENDFILE
+          mkdir -p build-src/.
+          cat > build-src/build.gradle <<'ENDFILE'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+          }
+          ENDFILE
+          mkdir -p build-src/.
+          cat > build-src/gradle.properties <<'ENDFILE'
+          org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
+          ENDFILE
+          mkdir -p build-src/app
+          cat > build-src/app/build.gradle <<'ENDFILE'
+          plugins { id 'com.android.application' }
+
+          android {
+              namespace 'com.vampire.ludonative'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.vampire.ludonative'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+              // एक ही चाबी से साइन होगा, ताकि नया वर्ज़न पुराने के ऊपर इंस्टॉल हो जाए
+              signingConfigs {
+                  project {
+                      storeFile file('project.keystore')
+                      storePassword 'shahiludo'
+                      keyAlias 'ludo'
+                      keyPassword 'shahiludo'
+                  }
+              }
+              buildTypes {
+                  release {
+                      signingConfig signingConfigs.project
+                      minifyEnabled false
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              lint { checkReleaseBuilds false }
+          }
+
+          tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
+          ENDFILE
+          mkdir -p build-src/app/src/main
+          cat > build-src/app/src/main/AndroidManifest.xml <<'ENDFILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application
+                  android:label="शाही लूडो नेटिव"
+                  android:icon="@drawable/ic_launcher"
+                  android:appCategory="game"
+                  android:allowBackup="true"
+                  android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:screenOrientation="portrait">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          ENDFILE
+          mkdir -p build-src/app/src/main/java/com/vampire/ludonative
+          cat > build-src/app/src/main/java/com/vampire/ludonative/Game.java <<'ENDFILE'
+          package com.vampire.ludonative;
+
+          import java.util.ArrayList;
+          import java.util.List;
+
+          /** खेल के नियम। इसमें Android की कोई चीज़ नहीं है। */
+          public class Game {
+              public static final int HOME = 56;      // घर पहुँच गई
+              public static final int LAST_TRACK = 50;
+
+              public final int[][] pos = new int[4][4]; // -1 = बेस में, 0..50 रास्ता, 51..55 घर की गली
+              public int[] seats = {0, 2};
+              public boolean vsComputer = true;
+              public int turn = 0;                     // seats के अंदर का नंबर
+              public int dice = 0;                     // 0 = अभी पासा चलना बाकी
+              public int winner = -1;
+
+              public void start(int players, boolean computer) {
+                  seats = players == 2 ? new int[]{0, 2} : players == 3 ? new int[]{0, 1, 2} : new int[]{0, 1, 2, 3};
+                  vsComputer = computer;
+                  for (int[] p : pos) for (int i = 0; i < 4; i++) p[i] = -1;
+                  turn = 0;
+                  dice = 0;
+                  winner = -1;
+              }
+
+              public int seat() { return seats[turn]; }
+
+              public boolean computerTurn() { return vsComputer && seat() != 0; }
+
+              public static int absolute(int seat, int rel) { return (seat * 13 + rel) % 52; }
+
+              public static boolean isSafe(int abs) { return abs % 13 == 0 || abs % 13 == 8; }
+
+              public boolean canMove(int token, int d) {
+                  int p = pos[seat()][token];
+                  if (p == HOME) return false;
+                  if (p < 0) return d == 6;
+                  return p + d <= HOME;
+              }
+
+              public List<Integer> movable() {
+                  List<Integer> out = new ArrayList<>();
+                  if (dice == 0 || winner >= 0) return out;
+                  for (int i = 0; i < 4; i++) if (canMove(i, dice)) out.add(i);
+                  return out;
+              }
+
+              /** गोटी चलाओ। true = कोई गोटी कटी। */
+              public boolean move(int token) {
+                  int s = seat(), d = dice;
+                  int p = pos[s][token];
+                  int np = p < 0 ? 0 : p + d;
+                  pos[s][token] = np;
+                  boolean cut = false;
+                  if (np <= LAST_TRACK) {
+                      int a = absolute(s, np);
+                      if (!isSafe(a)) {
+                          for (int o : seats) {
+                              if (o == s) continue;
+                              for (int i = 0; i < 4; i++) {
+                                  int q = pos[o][i];
+                                  if (q >= 0 && q <= LAST_TRACK && absolute(o, q) == a) {
+                                      pos[o][i] = -1;
+                                      cut = true;
+                                  }
+                              }
+                          }
+                      }
+                  }
+                  boolean all = true;
+                  for (int i = 0; i < 4; i++) all &= pos[s][i] == HOME;
+                  dice = 0;
+                  if (all) winner = s;
+                  else if (!(d == 6 || cut || np == HOME)) next();
+                  return cut;
+              }
+
+              public void next() {
+                  dice = 0;
+                  turn = (turn + 1) % seats.length;
+              }
+
+              /** कंप्यूटर की सबसे अच्छी चाल। */
+              public int best() {
+                  int bestToken = -1, bestScore = Integer.MIN_VALUE;
+                  int s = seat();
+                  for (int t : movable()) {
+                      int p = pos[s][t];
+                      int np = p < 0 ? 0 : p + dice;
+                      int score = np;
+                      if (p < 0) score += 200;
+                      if (np == HOME) score += 500;
+                      if (np > LAST_TRACK) score += 100;
+                      else {
+                          int a = absolute(s, np);
+                          if (isSafe(a)) score += 80;
+                          else {
+                              for (int o : seats) {
+                                  if (o == s) continue;
+                                  for (int i = 0; i < 4; i++) {
+                                      int q = pos[o][i];
+                                      if (q < 0 || q > LAST_TRACK) continue;
+                                      int b = absolute(o, q);
+                                      if (b == a) score += 1000;
+                                      int behind = (a - b + 52) % 52;
+                                      if (behind >= 1 && behind <= 6) score -= 60;
+                                  }
+                              }
+                          }
+                      }
+                      if (score > bestScore) { bestScore = score; bestToken = t; }
+                  }
+                  return bestToken;
+              }
+
+              public String save() {
+                  StringBuilder b = new StringBuilder();
+                  b.append(seats.length).append(',').append(vsComputer ? 1 : 0).append(',')
+                   .append(turn).append(',').append(dice).append(',').append(winner);
+                  for (int[] p : pos) for (int v : p) b.append(',').append(v);
+                  return b.toString();
+              }
+
+              public boolean load(String text) {
+                  if (text == null) return false;
+                  try {
+                      String[] a = text.split(",");
+                      start(Integer.parseInt(a[0]), a[1].equals("1"));
+                      turn = Integer.parseInt(a[2]);
+                      dice = Integer.parseInt(a[3]);
+                      winner = Integer.parseInt(a[4]);
+                      int k = 5;
+                      for (int[] p : pos) for (int i = 0; i < 4; i++) p[i] = Integer.parseInt(a[k++]);
+                      return true;
+                  } catch (RuntimeException e) {
+                      return false;
+                  }
+              }
+          }
+          ENDFILE
+          mkdir -p build-src/app/src/main/java/com/vampire/ludonative
+          cat > build-src/app/src/main/java/com/vampire/ludonative/GameView.java <<'ENDFILE'
+          package com.vampire.ludonative;
+
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import android.graphics.Canvas;
+          import android.graphics.Paint;
+          import android.graphics.Path;
+          import android.graphics.RectF;
+          import android.media.AudioManager;
+          import android.media.ToneGenerator;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.view.MotionEvent;
+          import android.view.View;
+
+          import java.util.List;
+          import java.util.Random;
+
+          /** पूरा खेल इसी एक View पर बनता है। स्क्रीन तभी दोबारा बनती है जब कुछ बदले। */
+          public class GameView extends View {
+              private static final int[][] TRACK = {
+                  {1,6},{2,6},{3,6},{4,6},{5,6},{6,5},{6,4},{6,3},{6,2},{6,1},{6,0},{7,0},{8,0},
+                  {8,1},{8,2},{8,3},{8,4},{8,5},{9,6},{10,6},{11,6},{12,6},{13,6},{14,6},{14,7},{14,8},
+                  {13,8},{12,8},{11,8},{10,8},{9,8},{8,9},{8,10},{8,11},{8,12},{8,13},{8,14},{7,14},{6,14},
+                  {6,13},{6,12},{6,11},{6,10},{6,9},{5,8},{4,8},{3,8},{2,8},{1,8},{0,8},{0,7},{0,6}
+              };
+              private static final int[][][] LANE = {
+                  {{1,7},{2,7},{3,7},{4,7},{5,7}},
+                  {{7,1},{7,2},{7,3},{7,4},{7,5}},
+                  {{13,7},{12,7},{11,7},{10,7},{9,7}},
+                  {{7,13},{7,12},{7,11},{7,10},{7,9}}
+              };
+              private static final int[][] BASE = {{0,0},{9,0},{9,9},{0,9}};
+              private static final float[][] FINISH = {{6.6f,7.5f},{7.5f,6.6f},{8.4f,7.5f},{7.5f,8.4f}};
+              private static final int[] COLOR = {0xffe53935, 0xff2e9e44, 0xfff6b800, 0xff1e73e8};
+              private static final String[] NAME = {"लाल", "हरा", "पीला", "नीला"};
+
+              private final Game game = new Game();
+              private final Handler handler = new Handler(Looper.getMainLooper());
+              private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Path path = new Path();
+              private final Random random = new Random();
+              private final SharedPreferences prefs;
+              private ToneGenerator tone;
+
+              private boolean menu = true;
+              private boolean busy = false;      // पासा या गोटी चल रही है
+              private boolean hasSaved;
+              private int players = 2;
+              private boolean computer = true;
+              private int shownDice = 6;
+              private String message = "";
+
+              private int moveSeat = -1, moveToken = -1, moveAt; // चलती गोटी का एनिमेशन
+
+              private float cell, left, top, unit;
+              private final RectF diceRect = new RectF(), backRect = new RectF();
+              private final RectF[] playerRects = {new RectF(), new RectF(), new RectF()};
+              private final RectF computerRect = new RectF(), startRect = new RectF(), resumeRect = new RectF();
+
+              public GameView(Context context) {
+                  super(context);
+                  prefs = context.getSharedPreferences("ludo", Context.MODE_PRIVATE);
+                  hasSaved = game.load(prefs.getString("game", null)) && game.winner < 0;
+                  try {
+                      tone = new ToneGenerator(AudioManager.STREAM_MUSIC, 45);
+                  } catch (RuntimeException e) {
+                      tone = null;
+                  }
+              }
+
+              // ---------- जीवन-चक्र ----------
+
+              public void pause() {
+                  handler.removeCallbacksAndMessages(null);
+                  busy = false;
+                  moveSeat = -1;
+                  if (!menu) save();
+              }
+
+              public void resume() {
+                  if (!menu) afterTurnChange();
+                  invalidate();
+              }
+
+              public void release() {
+                  if (tone != null) tone.release();
+                  tone = null;
+              }
+
+              public boolean back() {
+                  if (menu) return false;
+                  pause();
+                  hasSaved = game.winner < 0;
+                  menu = true;
+                  invalidate();
+                  return true;
+              }
+
+              private void save() {
+                  prefs.edit().putString("game", game.save()).apply();
+              }
+
+              private void beep(int type, int ms) {
+                  if (tone != null) tone.startTone(type, ms);
+              }
+
+              // ---------- खेल का बहाव ----------
+
+              private void afterTurnChange() {
+                  if (game.winner >= 0) {
+                      message = "🏆 " + NAME[game.winner] + " जीत गया!";
+                  } else if (game.dice != 0) {
+                      shownDice = game.dice;
+                      choose();
+                  } else {
+                      message = NAME[game.seat()] + (game.computerTurn() ? " (कंप्यूटर) की बारी" : " की बारी, पासा दबाएँ");
+                      if (game.computerTurn()) {
+                          busy = true;
+                          handler.postDelayed(() -> roll(), 600);
+                      }
+                  }
+                  invalidate();
+              }
+
+              private void roll() {
+                  busy = true;
+                  final int result = random.nextInt(6) + 1;
+                  shake(0, result);
+              }
+
+              private void shake(final int step, final int result) {
+                  if (step < 6) {
+                      shownDice = random.nextInt(6) + 1;
+                      beep(ToneGenerator.TONE_PROP_BEEP, 20);
+                      invalidate();
+                      handler.postDelayed(() -> shake(step + 1, result), 60);
+                  } else {
+                      shownDice = result;
+                      game.dice = result;
+                      busy = false;
+                      choose();
+                      invalidate();
+                  }
+              }
+
+              private void choose() {
+                  List<Integer> list = game.movable();
+                  if (list.isEmpty()) {
+                      message = NAME[game.seat()] + ": " + game.dice + " आया, कोई चाल नहीं";
+                      busy = true;
+                      handler.postDelayed(() -> {
+                          busy = false;
+                          game.next();
+                          save();
+                          afterTurnChange();
+                      }, 900);
+                  } else if (game.computerTurn()) {
+                      busy = true;
+                      final int token = game.best();
+                      handler.postDelayed(() -> animate(token), 400);
+                  } else if (list.size() == 1) {
+                      busy = true;
+                      final int token = list.get(0);
+                      handler.postDelayed(() -> animate(token), 250);
+                  } else {
+                      message = "कौन-सी गोटी चलें? उस पर टैप करें";
+                  }
+              }
+
+              private void animate(int token) {
+                  busy = true;
+                  moveSeat = game.seat();
+                  moveToken = token;
+                  int from = game.pos[moveSeat][token];
+                  moveAt = from < 0 ? 0 : from;
+                  int to = from < 0 ? 0 : from + game.dice;
+                  step(to);
+              }
+
+              private void step(final int to) {
+                  beep(ToneGenerator.TONE_PROP_BEEP, 25);
+                  invalidate();
+                  if (moveAt < to) {
+                      handler.postDelayed(() -> {
+                          moveAt++;
+                          step(to);
+                      }, 120);
+                  } else {
+                      handler.postDelayed(() -> {
+                          boolean cut = game.move(moveToken);
+                          if (cut) beep(ToneGenerator.TONE_PROP_NACK, 250);
+                          moveSeat = -1;
+                          busy = false;
+                          save();
+                          afterTurnChange();
+                      }, 150);
+                  }
+              }
+
+              private void newGame() {
+                  game.start(players, computer);
+                  shownDice = 6;
+                  menu = false;
+                  busy = false;
+                  save();
+                  afterTurnChange();
+              }
+
+              // ---------- टच ----------
+
+              @Override
+              public boolean onTouchEvent(MotionEvent e) {
+                  if (e.getActionMasked() != MotionEvent.ACTION_DOWN) return true;
+                  float x = e.getX(), y = e.getY();
+                  if (menu) {
+                      for (int i = 0; i < 3; i++) if (playerRects[i].contains(x, y)) players = i + 2;
+                      if (computerRect.contains(x, y)) computer = !computer;
+                      if (startRect.contains(x, y)) { hasSaved = false; newGame(); }
+                      else if (hasSaved && resumeRect.contains(x, y)) { menu = false; afterTurnChange(); }
+                      invalidate();
+                      return true;
+                  }
+                  if (backRect.contains(x, y)) { back(); return true; }
+                  if (busy) return true;
+                  if (game.winner >= 0) { back(); return true; }
+                  if (game.dice == 0) {
+                      if (diceRect.contains(x, y) && !game.computerTurn()) roll();
+                      return true;
+                  }
+                  if (game.computerTurn()) return true;
+                  int best = -1;
+                  float bestDistance = cell * cell * 1.4f;
+                  float[] p = new float[2];
+                  for (int t : game.movable()) {
+                      place(game.seat(), t, game.pos[game.seat()][t], p);
+                      float d = (p[0] - x) * (p[0] - x) + (p[1] - y) * (p[1] - y);
+                      if (d < bestDistance) { bestDistance = d; best = t; }
+                  }
+                  if (best >= 0) animate(best);
+                  return true;
+              }
+
+              // ---------- चित्र ----------
+
+              @Override
+              protected void onSizeChanged(int w, int h, int oldW, int oldH) {
+                  unit = Math.min(w / 100f, h / 180f);
+                  float size = Math.min(w - 4 * unit, h - 75 * unit);
+                  cell = size / 15f;
+                  left = (w - size) / 2f;
+                  top = 30 * unit;
+              }
+
+              @Override
+              protected void onDraw(Canvas c) {
+                  c.drawColor(0xff14102a);
+                  if (menu) drawMenu(c);
+                  else drawGame(c);
+              }
+
+              private void drawMenu(Canvas c) {
+                  float w = getWidth(), m = 8 * unit;
+                  text(c, "👑 शाही लूडो", w / 2, 30 * unit, 12 * unit, 0xffffd54f);
+                  text(c, "कितने खिलाड़ी?", w / 2, 52 * unit, 6 * unit, 0xffffffff);
+                  float bw = (w - 2 * m - 2 * 3 * unit) / 3;
+                  for (int i = 0; i < 3; i++) {
+                      float x = m + i * (bw + 3 * unit);
+                      playerRects[i].set(x, 58 * unit, x + bw, 74 * unit);
+                      button(c, playerRects[i], String.valueOf(i + 2), players == i + 2);
+                  }
+                  computerRect.set(m, 82 * unit, w - m, 98 * unit);
+                  button(c, computerRect, computer ? "🤖 कंप्यूटर के साथ" : "👥 दोस्तों के साथ", false);
+                  startRect.set(m, 108 * unit, w - m, 126 * unit);
+                  button(c, startRect, "▶ नया खेल", true);
+                  resumeRect.set(m, 132 * unit, w - m, 148 * unit);
+                  if (hasSaved) button(c, resumeRect, "पिछला खेल जारी रखें", false);
+              }
+
+              private void drawGame(Canvas c) {
+                  float w = getWidth();
+                  backRect.set(3 * unit, 4 * unit, 26 * unit, 15 * unit);
+                  button(c, backRect, "☰ मेनू", false);
+                  text(c, message, w / 2, 24 * unit, 5 * unit, game.winner >= 0 ? 0xffffd54f : COLOR[game.seat()]);
+
+                  fillCells(c, 0, 0, 15, 15, 0xfffaf6ec);
+                  for (int s = 0; s < 4; s++) {
+                      int bx = BASE[s][0], by = BASE[s][1];
+                      fillCells(c, bx, by, 6, 6, COLOR[s]);
+                      fillCells(c, bx + 0.8f, by + 0.8f, 4.4f, 4.4f, 0xffffffff);
+                      for (int t = 0; t < 4; t++) {
+                          circle(c, x(bx + 2 + (t % 2) * 2), y(by + 2 + (t / 2) * 2), cell * 0.62f, (COLOR[s] & 0x00ffffff) | 0x40000000);
+                      }
+                  }
+                  for (int i = 0; i < 52; i++) {
+                      int[] q = TRACK[i];
+                      int fill = i % 13 == 0 ? COLOR[i / 13] : 0xffffffff;
+                      box(c, q[0], q[1], fill);
+                      if (i % 13 == 8) text(c, "★", x(q[0] + 0.5f), y(q[1] + 0.82f), cell * 0.9f, 0xff9e9e9e);
+                  }
+                  for (int s = 0; s < 4; s++) for (int[] q : LANE[s]) box(c, q[0], q[1], COLOR[s]);
+
+                  triangle(c, 0, 6, 6, 6, 9);
+                  triangle(c, 1, 6, 6, 9, 6);
+                  triangle(c, 2, 9, 6, 9, 9);
+                  triangle(c, 3, 6, 9, 9, 9);
+
+                  float[] p = new float[2];
+                  List<Integer> movable = game.movable();
+                  for (int s : game.seats) {
+                      for (int t = 0; t < 4; t++) {
+                          boolean moving = s == moveSeat && t == moveToken;
+                          place(s, t, moving ? moveAt : game.pos[s][t], p);
+                          boolean glow = !busy && s == game.seat() && movable.contains(t);
+                          token(c, p[0], p[1], COLOR[s], glow);
+                      }
+                  }
+
+                  float cy = top + 15 * cell + 22 * unit;
+                  diceRect.set(w / 2 - 14 * unit, cy - 14 * unit, w / 2 + 14 * unit, cy + 14 * unit);
+                  drawDice(c, game.winner >= 0 ? 0xff888888 : COLOR[game.seat()]);
+              }
+
+              /** गोटी स्क्रीन पर कहाँ बनेगी। एक खाने में कई गोटियाँ हों तो थोड़ा हटाकर। */
+              private void place(int s, int t, int rel, float[] out) {
+                  float gx, gy;
+                  if (rel < 0) {
+                      gx = BASE[s][0] + 2 + (t % 2) * 2;
+                      gy = BASE[s][1] + 2 + (t / 2) * 2;
+                  } else if (rel == Game.HOME) {
+                      gx = FINISH[s][0] + (t % 2) * 0.3f - 0.15f;
+                      gy = FINISH[s][1] + (t / 2) * 0.3f - 0.15f;
+                  } else {
+                      int[] q = rel <= Game.LAST_TRACK ? TRACK[Game.absolute(s, rel)] : LANE[s][rel - 51];
+                      gx = q[0] + 0.5f + (t % 2) * 0.22f - 0.11f;
+                      gy = q[1] + 0.5f + (t / 2) * 0.22f - 0.11f;
+                  }
+                  out[0] = x(gx);
+                  out[1] = y(gy);
+              }
+
+              private float x(float gx) { return left + gx * cell; }
+
+              private float y(float gy) { return top + gy * cell; }
+
+              private void fillCells(Canvas c, float gx, float gy, float w, float h, int color) {
+                  paint.setStyle(Paint.Style.FILL);
+                  paint.setColor(color);
+                  c.drawRect(x(gx), y(gy), x(gx + w), y(gy + h), paint);
+              }
+
+              private void box(Canvas c, int gx, int gy, int color) {
+                  fillCells(c, gx, gy, 1, 1, color);
+                  paint.setStyle(Paint.Style.STROKE);
+                  paint.setStrokeWidth(Math.max(1f, cell * 0.04f));
+                  paint.setColor(0xff8d8d8d);
+                  c.drawRect(x(gx), y(gy), x(gx + 1), y(gy + 1), paint);
+                  paint.setStyle(Paint.Style.FILL);
+              }
+
+              private void triangle(Canvas c, int s, int ax, int ay, int bx, int by) {
+                  path.reset();
+                  path.moveTo(x(ax), y(ay));
+                  path.lineTo(x(bx), y(by));
+                  path.lineTo(x(7.5f), y(7.5f));
+                  path.close();
+                  paint.setStyle(Paint.Style.FILL);
+                  paint.setColor(COLOR[s]);
+                  c.drawPath(path, paint);
+              }
+
+              private void circle(Canvas c, float cx, float cy, float r, int color) {
+                  paint.setStyle(Paint.Style.FILL);
+                  paint.setColor(color);
+                  c.drawCircle(cx, cy, r, paint);
+              }
+
+              private void token(Canvas c, float cx, float cy, int color, boolean glow) {
+                  if (glow) circle(c, cx, cy, cell * 0.56f, 0xff000000);
+                  circle(c, cx, cy, cell * 0.46f, 0xffffffff);
+                  circle(c, cx, cy, cell * 0.37f, color);
+                  circle(c, cx - cell * 0.11f, cy - cell * 0.12f, cell * 0.11f, 0x99ffffff);
+              }
+
+              private void drawDice(Canvas c, int border) {
+                  paint.setStyle(Paint.Style.FILL);
+                  paint.setColor(border);
+                  c.drawRoundRect(diceRect, 6 * unit, 6 * unit, paint);
+                  RectF in = new RectF(diceRect);
+                  in.inset(1.8f * unit, 1.8f * unit);
+                  paint.setColor(0xffffffff);
+                  c.drawRoundRect(in, 5 * unit, 5 * unit, paint);
+                  float cx = diceRect.centerX(), cy = diceRect.centerY(), d = 7 * unit, r = 2.4f * unit;
+                  int n = shownDice, ink = 0xff222222;
+                  if (n % 2 == 1) circle(c, cx, cy, r, ink);
+                  if (n > 1) { circle(c, cx - d, cy - d, r, ink); circle(c, cx + d, cy + d, r, ink); }
+                  if (n > 3) { circle(c, cx + d, cy - d, r, ink); circle(c, cx - d, cy + d, r, ink); }
+                  if (n == 6) { circle(c, cx - d, cy, r, ink); circle(c, cx + d, cy, r, ink); }
+              }
+
+              private void button(Canvas c, RectF r, String label, boolean on) {
+                  paint.setStyle(Paint.Style.FILL);
+                  paint.setColor(on ? 0xffffc83d : 0xff342c5c);
+                  c.drawRoundRect(r, 4 * unit, 4 * unit, paint);
+                  float size = Math.min(6 * unit, r.height() * 0.5f);
+                  text(c, label, r.centerX(), r.centerY() + size * 0.35f, size, on ? 0xff241a00 : 0xffffffff);
+              }
+
+              private void text(Canvas c, String s, float cx, float baseline, float size, int color) {
+                  paint.setStyle(Paint.Style.FILL);
+                  paint.setTextAlign(Paint.Align.CENTER);
+                  paint.setTextSize(size);
+                  paint.setColor(color);
+                  c.drawText(s, cx, baseline, paint);
+              }
+          }
+          ENDFILE
+          mkdir -p build-src/app/src/main/java/com/vampire/ludonative
+          cat > build-src/app/src/main/java/com/vampire/ludonative/MainActivity.java <<'ENDFILE'
+          package com.vampire.ludonative;
+
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.view.View;
+          import android.view.WindowManager;
+
+          public class MainActivity extends Activity {
+              private GameView view;
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  view = new GameView(this);
+                  setContentView(view);
+              }
+
+              @Override
+              public void onWindowFocusChanged(boolean focus) {
+                  super.onWindowFocusChanged(focus);
+                  if (focus) {
+                      getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                              | View.SYSTEM_UI_FLAG_FULLSCREEN
+                              | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                              | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                              | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                              | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+                  }
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  view.resume();
+              }
+
+              @Override
+              protected void onPause() {
+                  view.pause();
+                  super.onPause();
+              }
+
+              @Override
+              protected void onDestroy() {
+                  view.release();
+                  super.onDestroy();
+              }
+
+              @Override
+              @SuppressWarnings("deprecation")
+              public void onBackPressed() {
+                  if (!view.back()) super.onBackPressed();
+              }
+          }
+          ENDFILE
+          mkdir -p build-src/app/src/main/res/drawable
+          cat > build-src/app/src/main/res/drawable/ic_launcher.xml <<'ENDFILE'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="48dp" android:height="48dp" android:viewportWidth="108" android:viewportHeight="108">
+              <path android:fillColor="#14102A" android:pathData="M0,0h108v108h-108z"/>
+              <path android:fillColor="#E53935" android:pathData="M18,34a16,16 0,1 0,32 0a16,16 0,1 0,-32 0z"/>
+              <path android:fillColor="#2E9E44" android:pathData="M58,34a16,16 0,1 0,32 0a16,16 0,1 0,-32 0z"/>
+              <path android:fillColor="#F6B800" android:pathData="M58,74a16,16 0,1 0,32 0a16,16 0,1 0,-32 0z"/>
+              <path android:fillColor="#1E73E8" android:pathData="M18,74a16,16 0,1 0,32 0a16,16 0,1 0,-32 0z"/>
+          </vector>
+          ENDFILE
+          base64 -d > build-src/app/project.keystore <<'ENDFILE'
+          MIIKAAIBAzCCCaoGCSqGSIb3DQEHAaCCCZsEggmXMIIJkzCCBaoGCSqGSIb3DQEHAaCCBZsEggWX
+          MIIFkzCCBY8GCyqGSIb3DQEMCgECoIIFQDCCBTwwZgYJKoZIhvcNAQUNMFkwOAYJKoZIhvcNAQUM
+          MCsEFKyW3coHD+91CG9EsQwc5Esy3YIiAgInEAIBIDAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQB
+          KgQQsFQ0OwqifSxcKxtGh6GbVwSCBNAzbTzgb3m7fudoR850s36Rio/ZFe34igVgS5ZKepsYBaIV
+          ErgZ7DKg7sLuNZaw09Pupjyv7E0N+Zo8jV55VHiWfI06ZukMxKS0hWoJGAznLKetGP9zlHjLIYyl
+          T6k6EUW6aXpblwl0pIdx2Wso3TbFIIAYBtHuPw9l4fnuxxY+5r+F1CB6H7Sfw41PKo49aqPKX6aE
+          cbcSYFiPFG02S6+sf8g0ljJgZhE/IFPOUn6yXhbRYBtHV+q7vs2OSCKT06moJrWKItTPcu4Tqzdi
+          i46UkU+gmT4/3YVrNtZyiiZFoYwYySFZFiR/wC1FB6K69Ix7VyVYq9VNDmyjuUs4IonyDGU8dw4h
+          wdlo+jq4/+NIekL/WlLvWU5mMh2qvg3WCFXd57+ovoYyLSa633nW4lZkw/EgDPMPsSfuRd8Tnk8O
+          9mlhXtgfCZAzMlW79MIEAKMWbXmKXFTu3P6CH0A/S68JMkJ6a4cq0XKrB4i3ifcpy9XVAHGgc7k9
+          8oQp8KeIlMFEvpInfrIRe5nTKnGHOd7c7AdbIDj70FzhpunV5+Yjm4tGg9uJVVeIxL1hGhyCrrp3
+          YJhOnYfQRbVSpYsIIQN630Wk7sbqspZhe5eJXuvzNv5eTa/XwM/Wc/1KhZfALRmFAxG4RaCzhc3O
+          HYhH8yAIYEvXvtV5ToUT74TnuSuApdGOJyXLqdveS3SRiTy7OnPHF0evS7Nwxi1jVR9ZQKDQgBTe
+          F1sKvzXLvJr0yySerZ3W8UVKL6tVtyuy65v6Zm9JITGzccr+ymg+rc+35ZcQ9qGjMcZBucCotzi/
+          Mxg2H3juCQd/IO422aGnI7XF+y2LU7zz9qEsn0nTorMJ9j/uIa/bX96Fwf+Lgs2eUbc1eyCGEvfa
+          nUtPxWXnDzbMJJQGx8w0E+K0iaExaFX/wBmHxnUKlXOFHa4zhdrEeezuJcUBgfqkllg1VK3hCRJj
+          xPjIk+cAWM3vz2kafNldukB8QKRwtHq0WsDAJOEh3JiRz+fN2FLffK1Gwwrw9o0vxSETME8vJj0c
+          8xwt6MqeJFrpAF1ei+J88dcdAer0j4fMOqcPyjJNFT3d9kWovogKBmRbQ4nLdkDYPF0G1rYVmBZ8
+          W3SnpbZovINRcU5VSzmj5ID67yaI8sP05HNZId8CuOyEi0x3F0P3yDgPrdVAWkb1bVDlnw7CgMut
+          i7boMjL8W2r7TD2jA70ljmZcqJ+og3z3xHy/SwbhYERmkOx1bzv/XmnGGzTCiL1kdz0VWoCQzhah
+          sKTBnUyUznSqatMzIuB7xThMHxNNmh65Em5g1nhIC6XqEufgt1DIWh9RgFTLUNMdIc9Ee9p/lyTx
+          zSaIb5emF6YyVynh/sowdlR21p2mIi7zQuX8t2A942kYyMdiS7yhb7c7cv8Yi7uLEg7chue3eQwr
+          i/bD8L7X4nncvBz1UZBEi/M1uBhSx1TS8tVjnhvWQq7seB8SWuA5bZZYfT9PlbcFm+beWo187+Ng
+          vF+OF70pd7zEfkUxC3pvBlSm6dEQUkLNR4tMtS4owC8WKamcXcSevaW/d7YIc6el1KvfxpTjSmS2
+          2PrYaWvWLI8lbtGzkJyX17eHRa7jb9SAaRAgclfmkb8+Fn+l6S9ELpyRQUUd9kUIRpNb0p/CZz27
+          uDE8MBcGCSqGSIb3DQEJFDEKHggAbAB1AGQAbzAhBgkqhkiG9w0BCRUxFAQSVGltZSAxNzk4NTQ2
+          ODk5MTMxMIID4QYJKoZIhvcNAQcGoIID0jCCA84CAQAwggPHBgkqhkiG9w0BBwEwZgYJKoZIhvcN
+          AQUNMFkwOAYJKoZIhvcNAQUMMCsEFFgbd05irP5bcTzLmFFbQEwxoJL+AgInEAIBIDAMBggqhkiG
+          9w0CCQUAMB0GCWCGSAFlAwQBKgQQx+Gp84ZJGmhZ1AQW95fbJ4CCA1ANcYvKURyJioXipUFi25Rp
+          zpffC6DMvtf2emgsAXcvLfENjL5XkaunVWYvaAL8f0TckR/ktxVanSC5ijVZ4NjjyVZ1ILUNvWVM
+          dg2JaixPUM3sU2UX+6UnV8kVBeDhmApeoFJ6vuJmiTCeyJFRoRs4vikLGS3MAlrd0dQLeAOSMxyk
+          3Pk0DJ9sXauDxIRhsna8rwA9ihPY/LF4sBQbKLY90QAIePUtxQLEJ8E2D/Y/1pDStj1eJzfOxeOk
+          boy3HVIbV5ejy7D0o/17Vv/IHM44TyOn/9g6HJYYWkqb/y461llbTYi/0Nisnpz36MsjjYfFWwky
+          jABXa0YBSOc2RjPuxsoatedAHwGvX3jFlrkZUmhya/2ykwUAGkDIvJy1d7h5yPhCaoN5c7x18PR0
+          n2qRsmpXwXzEhFHatclNEFfEanY3r8nGIwPxuZP4BohPdIpYHHmK7rwbUt8EbS4QA8zZU5rjJeZs
+          kFvvVdq3okvYK53e/dgh/mhnJItr2klt8Zwd+ieOy0IZqQv6csHSkcJzQxLCXzqHpUbO4lmVeft9
+          Caq/7hfRo72xNlTsd5BOEPg4sDGTFAA4bmliXsG2VRw6903Yzeo+/ldxwQGThSeu7uZwr4tFGHyf
+          shCqVoMroCwxdB+aCnDWjydNede8VyrfK3VyXm0oDnA6TSzhth9F4HeeTPEhbBDJiFDDyCIlgE5U
+          voTSbx74spzNGyFkxQmiwvbZCp27C+BqjjYAvfipE+WQMITg8uoLSHxGVHXOpqVWKD1HNjHLYia3
+          pF8hP9AVDZlnWyVNoGpjHwLJVRucxn1r5zNR7ojdOq980I5nt8R2vfhM8zLVE1Gjr7ZRnopcY1ML
+          lMOf7/yDC5+k9wrrqMJuUr45iZ2FqRyjdhqDPdnCAr3lxj7NBGMr3TQ89dMLityWPZbm9PdXNaaG
+          MC8WdJw2x9lHq6E/aeOSBbkXvDVj1JbOWpP8ynUZLKPOuh3kLjmBY3zGL667YBbpkLOjA4yfTChc
+          io9gXvQh4XV72Fd9LDRYxfX7jZ932h7X7yQ5ngsX7ijfNUvEoKfCW9XLC3roC21qutApGHNVPklo
+          +zmWjn7xfSMBnm+yRtacZHRzgc602GV+ys9wUYSSKdumvjBNMDEwDQYJYIZIAWUDBAIBBQAEIDRT
+          3QMKYeIQ84dL5AzZ6YntVqzxRzjSz55H1IWYvTcxBBSNvYlz1H227aRIdsBX4VbW2ZcO5AICJxA=
+          ENDFILE
+      - run: gradle -p build-src assembleRelease --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Shahi-Ludo-Native
+          path: build-src/app/build/outputs/apk/release/*.apk
